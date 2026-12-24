@@ -11,15 +11,19 @@
   input, select, button { background: #2a2a2a; color: #fff; border: 1px solid #444; border-radius: 6px; padding: 6px 8px; font-size: 13px; }
   button.primary { background: #d93025; border-color: #d93025; }
   button.active { background: #1e8e3e; border-color: #1e8e3e; }
+  button.recording { background: #d93025; border-color: #ff6b6b; animation: pulse 1s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.6; } }
   #viewer { flex: 1; position: relative; display: flex; align-items: center; justify-content: center; background: #000; overflow: hidden; }
   canvas { max-width: 100%; max-height: 100%; object-fit: contain; }
   #hud { position: absolute; top: 8px; right: 10px; background: rgba(0,0,0,0.55); padding: 4px 8px; border-radius: 4px; font-size: 12px; }
-  #toggleBarBtn { position: absolute; bottom: 12px; right: 12px; background: rgba(30,30,30,0.75); border: 1px solid #555; border-radius: 20px; padding: 6px 12px; font-size: 12px; }
+  #controls { position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); display: flex; gap: 10px; z-index: 20; }
+  #controls button { background: rgba(30,30,30,0.82); border: 1px solid #666; border-radius: 22px; padding: 8px 16px; font-size: 13px; }
+  #toggleBarBtn { position: absolute; bottom: 14px; right: 12px; background: rgba(30,30,30,0.75); border: 1px solid #555; border-radius: 20px; padding: 6px 12px; font-size: 12px; z-index: 20; }
 </style>
 </head>
 <body>
 <div id="toolbar">
-  <input id="camUrl" type="text" placeholder="http://192.168.1.100:8080/ccapi" style="flex:1; min-width:180px;">
+  <input id="camUrl" type="text" placeholder="http://192.168.1.2:8080/ccapi" style="flex:1; min-width:180px;">
   <select id="lvSize"><option value="medium" selected>中画质</option><option value="small">流畅</option></select>
   <button id="connectBtn" class="primary">连接</button>
   <label style="background:#2a2a2a; border:1px solid #444; border-radius:6px; padding:6px 8px;">导入.cube<input id="lutFile" type="file" style="display:none;"></label>
@@ -29,6 +33,11 @@
 <div id="viewer">
   <canvas id="glCanvas"></canvas>
   <div id="hud">未连接</div>
+  <div id="controls">
+    <button id="photoBtn">📷 拍照</button>
+    <button id="recBtn">⏺ 录像</button>
+    <button id="dlBtn">⬇ 最新照片</button>
+  </div>
   <button id="toggleBarBtn">菜单</button>
 </div>
 <script>
@@ -36,10 +45,12 @@ const camUrl = document.getElementById('camUrl'), lvSize = document.getElementBy
       connectBtn = document.getElementById('connectBtn'), lutFile = document.getElementById('lutFile'),
       lutToggle = document.getElementById('lutToggle'), lutMix = document.getElementById('lutMix'),
       toolbar = document.getElementById('toolbar'), hud = document.getElementById('hud'),
-      canvas = document.getElementById('glCanvas');
-camUrl.value = localStorage.getItem('ccapi_url') || 'http://192.168.1.100:8080/ccapi';
+      canvas = document.getElementById('glCanvas'),
+      photoBtn = document.getElementById('photoBtn'), recBtn = document.getElementById('recBtn'), dlBtn = document.getElementById('dlBtn');
 
-let running = false, lutEnabled = false, hasLut = false, lutSize = 2, lutName = '';
+camUrl.value = localStorage.getItem('ccapi_url') || 'http://192.168.1.2:8080/ccapi';
+
+let running = false, recording = false, lutEnabled = false, hasLut = false, lutSize = 2, lutName = '';
 const gl = canvas.getContext('webgl2');
 const vs = `#version 300 es\nin vec2 aPos; out vec2 vUv;\nvoid main(){ vUv=vec2(aPos.x*.5+.5,1.-(aPos.y*.5+.5)); gl_Position=vec4(aPos,0,1); }`;
 const fs = `#version 300 es\nprecision highp float; precision highp sampler3D; in vec2 vUv;\nuniform sampler2D uImg; uniform sampler3D uLut; uniform float uSize, uMix; uniform int uUse; out vec4 o;\nvoid main(){ vec4 c=texture(uImg,vUv); if(uUse==0){o=c;return;} vec3 g=texture(uLut,(clamp(c.rgb,0.,1.)*(uSize-1.)+.5)/uSize).rgb; o=vec4(mix(c.rgb,g,uMix),1.); }`;
@@ -50,6 +61,8 @@ const a = gl.getAttribLocation(p, 'aPos'); gl.enableVertexAttribArray(a); gl.ver
 const setTex = (u, t) => { const tx = gl.createTexture(); gl.activeTexture(u); gl.bindTexture(t, tx); gl.texParameteri(t, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(t, gl.TEXTURE_MAG_FILTER, gl.LINEAR); gl.texParameteri(t, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(t, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); if(t===gl.TEXTURE_3D) gl.texParameteri(t, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE); return tx; };
 const imgTex = setTex(gl.TEXTURE0, gl.TEXTURE_2D), lutTex = setTex(gl.TEXTURE1, gl.TEXTURE_3D);
 gl.uniform1i(gl.getUniformLocation(p, 'uImg'), 0); gl.uniform1i(gl.getUniformLocation(p, 'uLut'), 1);
+
+const getBase = () => camUrl.value.trim().replace(/\/+$/, '');
 
 function render() {
   gl.uniform1f(gl.getUniformLocation(p, 'uSize'), lutSize);
@@ -81,8 +94,60 @@ lutToggle.onclick = () => { lutEnabled = !lutEnabled; lutToggle.textContent = lu
 lutMix.oninput = render;
 document.getElementById('toggleBarBtn').onclick = () => toolbar.classList.toggle('hidden');
 
+// 拍照
+photoBtn.onclick = async () => {
+  try {
+    const r = await fetch(`${getBase()}/ver100/shooting/control/shutterbutton`, {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ af: true })
+    });
+    if (!r.ok) throw new Error('请确认相机处于拍照模式');
+  } catch (e) { alert('拍照失败: ' + e.message); }
+};
+
+// 录像开始/停止
+recBtn.onclick = async () => {
+  const action = recording ? 'stop' : 'start';
+  try {
+    const r = await fetch(`${getBase()}/ver100/shooting/control/recbutton`, {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action })
+    });
+    if (!r.ok) throw new Error('请确认相机拨盘处于录像模式');
+    recording = !recording;
+    recBtn.textContent = recording ? '⏹ 停止' : '⏺ 录像';
+    recBtn.classList.toggle('recording', recording);
+  } catch (e) { alert('录像操作失败: ' + e.message); }
+};
+
+// 下载相机存储卡里最新的一张照片/文件
+dlBtn.onclick = async () => {
+  const base = getBase();
+  dlBtn.textContent = '获取中...';
+  try {
+    let r = await fetch(`${base}/ver100/contents`);
+    if (!r.ok) r = await fetch(`${base}/ver110/contents`);
+    if (!r.ok) throw new Error('无法读取存储卡');
+    const storages = (await r.json()).url;
+    if (!storages || !storages.length) throw new Error('未检测到存储卡');
+
+    const dirs = (await (await fetch(storages[storages.length - 1])).json()).url;
+    if (!dirs || !dirs.length) throw new Error('存储卡内无文件夹');
+
+    const files = (await (await fetch(dirs[dirs.length - 1])).json()).url;
+    if (!files || !files.length) throw new Error('文件夹内无照片');
+
+    const latestUrl = files[files.length - 1];
+    const fileName = latestUrl.split('/').pop().split('?')[0] || `CANON_${Date.now()}.JPG`;
+    if (window.AndroidBridge) window.AndroidBridge.downloadFile(latestUrl, fileName);
+    else window.open(latestUrl, '_blank');
+  } catch (e) {
+    alert('下载失败: ' + e.message);
+  } finally {
+    dlBtn.textContent = '⬇ 最新照片';
+  }
+};
+
 connectBtn.onclick = async () => {
-  const base = camUrl.value.trim().replace(/\/+$/, '');
+  const base = getBase();
   if (running) {
     running = false; connectBtn.textContent = '连接'; connectBtn.classList.add('primary'); hud.textContent = '已断开';
     fetch(`${base}/ver100/shooting/liveview`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({liveviewsize:'off', cameradisplay:'on'}) }).catch(()=>{});
@@ -91,7 +156,7 @@ connectBtn.onclick = async () => {
   localStorage.setItem('ccapi_url', base); hud.textContent = '连接中...';
   try {
     const r = await fetch(`${base}/ver100/shooting/liveview`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({liveviewsize: lvSize.value, cameradisplay:'on'}) });
-    if (!r.ok) throw new Error('相机拒绝连接，请检查网络或关闭认证');
+    if (!r.ok) throw new Error('相机拒绝连接');
     running = true; connectBtn.textContent = '断开'; connectBtn.classList.remove('primary');
     let frames = 0, lastT = performance.now();
     while (running) {
